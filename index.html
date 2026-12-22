@@ -71,7 +71,18 @@ input:focus{border-color:#555;}
 .vsub{font-size:12px;color:var(--fg2);}
 .vcard.watched{opacity:.45;}
 .chanlink{text-decoration:underline dotted;text-underline-offset:2px;cursor:pointer;}
-.unwatchBtn{margin-top:6px;}
+.vactions{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;}
+.prog{position:absolute;left:0;bottom:0;height:3px;background:var(--accent);}
+.vcard{position:relative;}
+.vlist{overflow-x:hidden;overflow-x:clip;}
+.swl,.swr{position:absolute;top:0;bottom:0;display:flex;align-items:center;padding:0 16px;
+  font-size:14px;font-weight:600;color:var(--fg);}
+.swl{left:100%;} .swr{right:100%;}
+.sheethead{display:flex;gap:12px;align-items:flex-start;}
+.sheethead h3{flex:1;line-height:1.35;}
+.sheethead .btn{flex:none;}
+.sheet .plsum{background:var(--bg);}
+.sheet .pl-actions{margin:0;}
 .schans .chanrow{padding:8px 14px;}
 .empty{padding:60px 24px;text-align:center;color:var(--fg2);font-size:15px;line-height:1.5;}
 .spinner{margin:50px auto;width:28px;height:28px;border:3px solid var(--bg3);
@@ -191,6 +202,11 @@ input:focus{border-color:#555;}
     <div id="feedContent"><div class="empty">Add your API key and channels in Settings to build your feed.</div></div>
   </div>
 
+  <!-- LATER -->
+  <div class="screen" id="screen-later">
+    <div id="laterContent"></div>
+  </div>
+
   <!-- SEARCH -->
   <div class="screen" id="screen-search">
     <div class="searchbar">
@@ -289,6 +305,7 @@ input:focus{border-color:#555;}
           <button class="btn small" id="clearWatchedBtn">Clear watch history</button>
           <span class="hint" id="watchedCount" style="margin:0"></span>
         </div>
+        <div class="hint" style="margin:0 0 10px">In the feed, swipe right to save a video for later or left to mark it watched.</div>
         <label for="perChannel">Videos per channel (1–50)</label>
         <input type="number" id="perChannel" min="1" max="50" inputmode="numeric" value="8">
       </div>
@@ -302,7 +319,7 @@ input:focus{border-color:#555;}
           <button class="btn small" id="importBtn">Import</button>
           <input type="file" id="importFile" accept=".json" style="display:none">
         </div>
-        <div class="hint">Exports channels and preferences (not your API keys) as a JSON file.</div>
+        <div class="hint">Exports channels, saved videos, history and preferences (not your API keys) as a JSON file.</div>
       </div>
     </div>
   </div>
@@ -311,6 +328,9 @@ input:focus{border-color:#555;}
 <nav>
   <button id="tab-feed" class="active">
     <svg viewBox="0 0 24 24"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4z"/></svg>Feed
+  </button>
+  <button id="tab-later">
+    <svg viewBox="0 0 24 24"><path d="M17 3H7a2 2 0 0 0-2 2v16l7-3 7 3V5a2 2 0 0 0-2-2z"/></svg>Later
   </button>
   <button id="tab-search">
     <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>Search
