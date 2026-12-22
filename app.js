@@ -299,6 +299,7 @@ function renderVideos(el, videos, emptyMsg, opts = {}) {
       const b = card.querySelector(sel);
       if (b) b.addEventListener("click", e => { e.stopPropagation(); fn(b); });
     };
+    on(".vtake", p => p.classList.toggle("open"));   // tap to read it in full, tap again to fold
     on(".sumBtn", () => openSummarySheet(videoInfo(card.dataset)));
     on(".laterBtn", b => {
       addLater(card.dataset);
