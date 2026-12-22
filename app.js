@@ -36,6 +36,8 @@ let state = {
   // (older versions stored plain id strings — migrated below)
   watched: (store.get("watched", []) || []).map(w =>
     typeof w === "string" ? { id: w, ts: 0 } : w),
+  later: store.get("later", []),                   // saved videos, oldest first
+  progress: store.get("progress", []),             // [{...video,t,ts}] unfinished, oldest first
   feedCache: store.get("feedCache", null)          // {ts, videos}
 };
 
@@ -61,7 +63,51 @@ function unwatch(id) {
   store.set("watched", state.watched);
 }
 function feedFilter(videos) {
-  return state.hideWatched ? videos.filter(v => !watchedSet.has(v.id)) : videos;
+  return videos.filter(v => !isLater(v.id) && !(state.hideWatched && watchedSet.has(v.id)));
+}
+
+/* ---------------- watch later & resume ---------------- */
+const videoInfo = (v) => ({
+  id: v.id, title: v.title || "", channel: v.channel || "",
+  channelId: v.channelId || "", published: v.published || "", dur: +v.dur || 0
+});
+const isLater = (id) => state.later.some(x => x.id === id);
+function addLater(v) {
+  if (isLater(v.id)) return;
+  state.later = [...state.later, videoInfo(v)].slice(-500);
+  store.set("later", state.later);
+}
+function removeLater(id) {
+  state.later = state.later.filter(x => x.id !== id);
+  store.set("later", state.later);
+}
+const progressOf = (id) => state.progress.find(x => x.id === id);
+function clearProgress(id) {
+  state.progress = state.progress.filter(x => x.id !== id);
+  store.set("progress", state.progress);
+}
+/* dealt with: watched, and gone from Later and Continue watching */
+function finishVideo(v) {
+  markWatched(v); removeLater(v.id); clearProgress(v.id);
+}
+
+const RESUME_MIN = 60;                             // seconds; ignore anything barely started
+function playbackPos() {
+  const v = vid();
+  if (v) return { t: v.currentTime || 0, d: v.duration || 0 };
+  if (ytp) return { t: ytp.getCurrentTime() || 0, d: ytp.getDuration() || 0 };
+  return null;
+}
+function saveProgress() {
+  const c = current, p = c && playbackPos();
+  if (!p || p.t < RESUME_MIN) return;
+  if (c.dur && p.d && Math.abs(p.d - c.dur) > 5) return;   // an ad is playing, not the video
+  const d = c.dur || p.d;
+  c.at = p.t;
+  if (d && d - p.t < Math.max(20, Math.min(120, d * 0.05))) return finishVideo(c);
+  state.progress = [...state.progress.filter(x => x.id !== c.id),
+    { ...videoInfo(c), t: Math.floor(p.t), ts: Date.now() }].slice(-100);
+  store.set("progress", state.progress);
 }
 
 const $ = (id) => document.getElementById(id);
@@ -153,7 +199,7 @@ async function loadFeed(force) {
   // cache.videos[0].channelId check: refetch caches written by older app versions
   if (!force && cache && Date.now() - cache.ts < 15 * 60 * 1000 && cache.videos.length
       && cache.videos[0].channelId) {
-    renderVideos(el, feedFilter(cache.videos), "You're all caught up.", { swipe: true });
+    renderVideos(el, feedFilter(cache.videos), "You're all caught up.", { swipe: "feed" });
     return;
   }
   el.innerHTML = `<div class="spinner"></div>`;
@@ -196,7 +242,7 @@ async function loadFeed(force) {
 
     state.feedCache = { ts: Date.now(), videos };
     store.set("feedCache", state.feedCache);
-    renderVideos(el, feedFilter(videos), "You're all caught up.", { swipe: true });
+    renderVideos(el, feedFilter(videos), "You're all caught up.", { swipe: "feed" });
   } catch (e) {
     el.innerHTML = `<div class="empty">${esc(apiErrorMessage(e))}</div>`;
   }
@@ -212,11 +258,17 @@ function renderVideos(el, videos, emptyMsg, opts = {}) {
       <div class="thumbwrap">
         <img loading="lazy" src="https://i.ytimg.com/vi/${esc(v.id)}/mqdefault.jpg" alt="">
         ${v.dur ? `<span class="dur">${fmtDuration(v.dur)}</span>` : ""}
+        ${v.dur && progressOf(v.id) ? `<span class="prog" style="width:${Math.min(100, progressOf(v.id).t / v.dur * 100)}%"></span>` : ""}
       </div>
       <div class="vmeta">
         <p class="vtitle">${esc(v.title)}</p>
         <p class="vsub"><span class="chanlink">${esc(v.channel)}</span> · ${timeAgo(v.published)}</p>
-        ${opts.unwatch ? `<button class="btn small unwatchBtn">Unwatch</button>` : ""}
+        <div class="vactions">
+          <button class="btn small sumBtn">Summarise</button>
+          ${opts.save ? `<button class="btn small laterBtn"${isLater(v.id) ? " disabled" : ""}>${isLater(v.id) ? "Saved ✓" : "Later"}</button>` : ""}
+          ${opts.done ? `<button class="btn small doneBtn">Done</button>` : ""}
+          ${opts.unwatch ? `<button class="btn small unwatchBtn">Unwatch</button>` : ""}
+        </div>
       </div>
     </div>`).join("") + `</div>`;
   el.querySelectorAll(".vcard").forEach(card => {
@@ -239,16 +291,39 @@ function renderVideos(el, videos, emptyMsg, opts = {}) {
       renderWatched();
       toast("Moved back to the feed");
     });
-    if (opts.swipe) attachSwipe(card, () => {
-      markWatched(card.dataset);
-      loadFeed(false);
-      toast("Marked watched — find it in the Watched tab");
+    const on = (sel, fn) => {
+      const b = card.querySelector(sel);
+      if (b) b.addEventListener("click", e => { e.stopPropagation(); fn(b); });
+    };
+    on(".sumBtn", () => openSummarySheet(videoInfo(card.dataset)));
+    on(".laterBtn", b => {
+      addLater(card.dataset);
+      b.textContent = "Saved ✓"; b.disabled = true;
+    });
+    const done = () => { finishVideo(card.dataset); refreshList(); toast("Marked watched"); };
+    on(".doneBtn", done);
+    if (opts.swipe) attachSwipe(card, {
+      left: done,
+      right: opts.swipe === "feed" ? () => {
+        addLater(card.dataset); refreshList(); toast("Saved to Later");
+      } : null
     });
   });
 }
 
-/* swipe horizontally on a feed card to mark it watched */
-function attachSwipe(card, onDismiss) {
+/* re-render whichever list is on screen */
+function refreshList() {
+  if ($("channelView").classList.contains("open") && chView.id) {
+    renderVideos($("cvContent"), chView.videos, "No videos found.", { dimWatched: true, save: true });
+  } else if ($("screen-feed").classList.contains("active")) loadFeed(false);
+  else if ($("screen-later").classList.contains("active")) renderLater();
+  else if ($("screen-watched").classList.contains("active")) renderWatched();
+}
+
+/* swipe a card: left marks it watched, right (feed only) saves it for later */
+function attachSwipe(card, actions) {
+  card.insertAdjacentHTML("beforeend", `<span class="swl">Watched</span>` +
+    (actions.right ? `<span class="swr">Later</span>` : ""));
   let sx = 0, sy = 0, dx = 0, tracking = false, locked = false;
   card.addEventListener("touchstart", e => {
     const t = e.touches[0];
@@ -266,9 +341,10 @@ function attachSwipe(card, onDismiss) {
       if (Math.abs(dx) < 12) return;
       locked = true;
     }
+    if (dx > 0 && !actions.right) dx = 0;
     card._swipedAt = Date.now();
     card.style.transform = `translateX(${dx}px)`;
-    card.style.opacity = String(Math.max(0.25, 1 - Math.abs(dx) / 260));
+    card.style.opacity = String(Math.max(0.5, 1 - Math.abs(dx) / 400));
   }, { passive: true });
   card.addEventListener("touchend", () => {
     if (!tracking && !locked) return;
@@ -277,13 +353,32 @@ function attachSwipe(card, onDismiss) {
       card.style.transition = "transform .18s ease-out, opacity .18s ease-out";
       card.style.transform = `translateX(${dx > 0 ? 480 : -480}px)`;
       card.style.opacity = "0";
-      setTimeout(onDismiss, 180);
+      setTimeout(dx > 0 ? actions.right : actions.left, 180);
     } else {
       card.style.transition = "transform .15s ease-out, opacity .15s ease-out";
       card.style.transform = ""; card.style.opacity = "";
     }
     locked = false;
   });
+}
+
+/* ---------------- later tab ---------------- */
+function renderLater() {
+  const el = $("laterContent");
+  const going = state.progress.slice(-10).reverse();
+  const saved = state.later.filter(v => !going.some(p => p.id === v.id)).reverse();   // newest first
+  el.innerHTML = "";
+  if (!going.length && !saved.length) {
+    el.innerHTML = `<div class="empty">Nothing saved. Swipe a video right in the feed to keep it for later.</div>`;
+    return;
+  }
+  for (const [label, videos] of [["Continue watching", going], ["Watch later", saved]]) {
+    if (!videos.length) continue;
+    const box = document.createElement("div");
+    el.insertAdjacentHTML("beforeend", `<p class="pl-label" style="padding:0 14px;margin:10px 0 2px">${label}</p>`);
+    el.appendChild(box);
+    renderVideos(box, videos, "", { swipe: "later", done: true });
+  }
 }
 
 /* ---------------- watched tab ---------------- */
@@ -318,7 +413,7 @@ async function openChannel(cid, title) {
     if (state.hideShorts) videos = videos.filter(v => !isShort(v));
     if (chView.id !== cid) return;               // view changed meanwhile
     chView.videos = videos;
-    renderVideos($("cvContent"), videos, "No videos found.", { dimWatched: true });
+    renderVideos($("cvContent"), videos, "No videos found.", { dimWatched: true, save: true });
   } catch (e) {
     if (chView.id === cid) $("cvContent").innerHTML = `<div class="empty">${esc(apiErrorMessage(e))}</div>`;
   }
@@ -328,8 +423,7 @@ function closeChannel() {
   $("cvContent").innerHTML = "";
   chView = { id: null, title: "", videos: [] };
   document.body.style.overflow = "";
-  if ($("screen-feed").classList.contains("active")) loadFeed(false);
-  if ($("screen-watched").classList.contains("active")) renderWatched();
+  refreshList();
 }
 
 /* ---------------- search ---------------- */
@@ -386,7 +480,7 @@ async function runSearch(q) {
     }
     const vbox = document.createElement("div");
     el.appendChild(vbox);
-    renderVideos(vbox, videos, "No videos found.");
+    renderVideos(vbox, videos, "No videos found.", { save: true });
   } catch (e) {
     el.innerHTML = `<div class="empty">${esc(apiErrorMessage(e))}</div>`;
   }
@@ -402,17 +496,20 @@ let current = null;
 let streams = [];
 
 const vid = () => document.getElementById("vid");
-const officialSrc = (id) =>
-  `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1&playsinline=1`;
-const officialIframe = (id) =>
-  `<iframe src="${esc(officialSrc(id))}" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
+const officialSrc = (id, at = 0) =>
+  `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1&playsinline=1&start=${Math.floor(at)}`;
+const officialIframe = (id, at) =>
+  `<iframe src="${esc(officialSrc(id, at))}" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
 
-function openPlayer(d) {
-  current = { id: d.id, title: d.title, channel: d.channel, published: d.published };
+function openPlayer(d, startAt) {
+  const saved = progressOf(d.id);
+  // current.at: where playback should (re)start, kept up to date by saveProgress
+  current = { ...videoInfo(d), at: startAt ?? (saved ? Math.max(0, saved.t - 3) : 0) };
+  if (saved && startAt === undefined) toast("Resuming at " + fmtDuration(Math.floor(current.at)));
   markWatched(d);
   $("plTitle").textContent = d.title;
   $("plSub").textContent = `${d.channel} · ${timeAgo(d.published)}`;
-  streams = [];
+  streams = []; ytp = null; onYouTube = false;
   setDescription("");
   resetSummary();
   renderSpeedChips();
@@ -420,8 +517,7 @@ function openPlayer(d) {
   $("player").classList.add("open");
   document.body.style.overflow = "hidden";
   if (state.instance === YT_OFFICIAL) {
-    $("plVideo").innerHTML = officialIframe(d.id);
-    loadDescriptionFromYT(d.id);
+    mountYouTube();
   } else {
     startInvidious();
   }
@@ -445,7 +541,7 @@ async function loadDescriptionFromYT(id) {
 async function fetchStreams(instance, id) {
   const url = `${instance}/api/v1/videos/${id}${state.proxy ? "?local=true" : ""}`;
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 10000);
+  const t = setTimeout(() => ctrl.abort(), 5000);
   const res = await fetch(url, { signal: ctrl.signal });
   clearTimeout(t);
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -458,7 +554,10 @@ async function fetchStreams(instance, id) {
 }
 
 let sourceQueue = [];
+/* Most public sources no longer serve video to web apps. Once all have failed,
+   go straight to YouTube for a day instead of waiting for them on every video. */
 function startInvidious() {
+  if (Date.now() < store.get("adFreeRetryAt", 0)) return mountYouTube();
   sourceQueue = [state.instance, ...allInstances().filter(i => i !== state.instance)];
   tryNextSource();
 }
@@ -480,11 +579,15 @@ async function tryNextSource() {
       streams = r.fs;
       renderQualityChips();
       const pick = streams.find(s => (s.qualityLabel || s.resolution) === state.quality) || streams[0];
-      mountVideo(pick, 0);
+      mountVideo(pick, current.at);
       return;
     } catch (e) { /* try next source */ }
   }
-  if (current && current.id === id) playerError();
+  if (current && current.id === id) {
+    store.set("adFreeRetryAt", Date.now() + 24 * 60 * 60 * 1000);
+    toast("No ad-free source available. Playing via YouTube");
+    mountYouTube();
+  }
 }
 
 function mountVideo(streamObj, startAt) {
@@ -500,34 +603,66 @@ function mountVideo(streamObj, startAt) {
   v.play().catch(() => {});
 }
 
-function playerError() {
-  if (!current) return;
-  $("plVideo").innerHTML = `<div class="plmsg">
-      <p>This source couldn't play the video.</p>
-      <p style="color:var(--fg2);font-size:13px;margin:0">Switch source in Settings → Player, or:</p>
-      <button class="btn" id="ytFallback">Play via YouTube (may show ads)</button>
-    </div>`;
-  $("ytFallback").addEventListener("click", () => {
-    $("plVideo").innerHTML = officialIframe(current.id);
-    loadDescriptionFromYT(current.id);
+/* Official YouTube player, driven through YouTube's IFrame API so that the
+   speed buttons, summary pause and timestamps work there too. */
+let ytApi = null;                                  // promise for the API script
+let ytp = null;                                    // YT.Player once it is ready
+let onYouTube = false;
+function loadYouTubeApi() {
+  if (!ytApi) {
+    ytApi = new Promise((resolve, reject) => {
+      if (window.YT && window.YT.Player) return resolve();
+      window.onYouTubeIframeAPIReady = resolve;
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.onerror = () => { tag.remove(); reject(new Error("blocked")); };
+      setTimeout(() => reject(new Error("timeout")), 8000);
+      document.head.appendChild(tag);
+    });
+    ytApi.catch(() => { ytApi = null; });          // allow another try next time
+  }
+  return ytApi;
+}
+function applyYouTubeSpeed() {
+  if (ytp && ytp.getPlaybackRate() !== state.speed) ytp.setPlaybackRate(state.speed);
+}
+async function mountYouTube() {
+  const v = current;
+  ytp = null; onYouTube = true; streams = [];
+  renderQualityChips();
+  loadDescriptionFromYT(v.id);
+  $("plVideo").innerHTML = `<div id="ytMount"></div>`;
+  try { await loadYouTubeApi(); }
+  catch (e) {                                      // plain embed: plays, but without speed control
+    if (current === v) $("plVideo").innerHTML = officialIframe(v.id, v.at);
+    return;
+  }
+  if (current !== v) return;                       // player closed / changed meanwhile
+  const player = new YT.Player("ytMount", {
+    host: "https://www.youtube-nocookie.com", videoId: v.id, width: "100%", height: "100%",
+    playerVars: { autoplay: 1, playsinline: 1, rel: 0, start: Math.floor(v.at) },
+    events: {
+      onReady: () => { if (current === v) { ytp = player; applyYouTubeSpeed(); } },
+      // 1 = playing: set the speed again, as an ad can reset it
+      onStateChange: e => {
+        if (current !== v) return;
+        if (e.data === 1) applyYouTubeSpeed(); else saveProgress();
+      }
+    }
   });
 }
 
 function closePlayer() {
+  saveProgress();
+  resetSummary();
   $("player").classList.remove("open");
   $("plVideo").innerHTML = "";
   const channelOpen = $("channelView").classList.contains("open");
   document.body.style.overflow = channelOpen ? "hidden" : "";
   current = null;
-  streams = [];
+  streams = []; ytp = null; onYouTube = false;
   // refresh whatever list sits underneath so just-watched videos update
-  if (channelOpen && chView.id) {
-    renderVideos($("cvContent"), chView.videos, "No videos found.", { dimWatched: true });
-  } else if ($("screen-feed").classList.contains("active")) {
-    loadFeed(false);
-  } else if ($("screen-watched").classList.contains("active")) {
-    renderWatched();
-  }
+  refreshList();
 }
 
 /* ---------------- copy link ---------------- */
@@ -687,15 +822,11 @@ function resetSummary() {
   $("summaryBtn").textContent = "Summarise";
 }
 
-async function toggleSummary() {
-  if (!current) return;
-  const v = current, box = $("plSummary"), btn = $("summaryBtn");
-  if (box.style.display !== "none") return resetSummary();   // second tap hides it
-  if (vid()) vid().pause();
-  box.style.display = "block";
+/* Fills box with the summary, or with the hand-over to Claude. alive() turns
+   false once the user has moved on. Must be called directly from the tap. */
+async function runSummary(v, box, alive, onSeek) {
   const saved = savedSummaries().find(s => s.id === v.id);
-  if (saved) { btn.textContent = "Hide summary"; return showSummary(saved.text); }
-  btn.disabled = true; btn.textContent = "Summarising…";
+  if (saved) return showSummary(saved.text, box, onSeek);
   box.innerHTML = `<p style="color:var(--fg2)">Reading the captions…</p>`;
   try {
     const job = summaryJob(v);
@@ -703,19 +834,53 @@ async function toggleSummary() {
       : copyWhenReady(job.then(r => { if (!r.prompt) throw new Error("no prompt"); return r.prompt; }));
     const r = await job;
     const ready = r.prompt && await copied;
-    if (current !== v) return;                     // player closed / changed meanwhile
-    btn.textContent = "Hide summary";
-    if (r.summary) showSummary(r.summary);
-    else { showPromptSend(r.prompt); if (ready) openShortcut(); }
+    if (!alive()) return;
+    if (r.summary) showSummary(r.summary, box, onSeek);
+    else { showPromptSend(r.prompt, box); if (ready) openShortcut(); }
   } catch (e) {
-    if (current !== v) return;
-    btn.textContent = "Close";
-    box.innerHTML = `<p>${esc(e.message)}</p>`;
+    if (alive()) box.innerHTML = `<p>${esc(e.message)}</p>`;
   }
-  btn.disabled = false;
 }
 
-function showSummary(text) {
+async function toggleSummary() {
+  if (!current) return;
+  const v = current, box = $("plSummary"), btn = $("summaryBtn");
+  if (box.style.display !== "none") return resetSummary();   // second tap hides it
+  if (vid()) vid().pause(); else if (ytp) ytp.pauseVideo();
+  box.style.display = "block";
+  btn.disabled = true; btn.textContent = "Summarising…";
+  await runSummary(v, box, () => current === v, seekTo);
+  if (current !== v) return;                       // player closed / changed meanwhile
+  btn.disabled = false; btn.textContent = "Hide summary";
+}
+
+/* summary straight from a list, without opening (or marking) the video */
+let sheetVideo = null;
+function closeSheet() {
+  sheetVideo = null;
+  $("modal").classList.remove("open");
+  $("sheetContent").innerHTML = "";
+}
+function openSummarySheet(v) {
+  sheetVideo = v;
+  $("sheetContent").innerHTML = `
+    <div class="sheethead"><h3>${esc(v.title)}</h3><button class="btn small" id="shClose">Close</button></div>
+    <div class="plsum" id="shSummary" aria-live="polite"></div>
+    <div class="pl-actions">
+      <button class="btn" id="shWatched">Watched</button>
+      <button class="btn" id="shLater"${isLater(v.id) ? " disabled" : ""}>${isLater(v.id) ? "Saved ✓" : "Later"}</button>
+      <button class="btn" id="shWatch">Watch</button>
+    </div>`;
+  $("modal").classList.add("open");
+  const play = at => { closeSheet(); openPlayer(v, at); };
+  $("shClose").addEventListener("click", closeSheet);
+  $("shWatched").addEventListener("click", () => { finishVideo(v); closeSheet(); refreshList(); toast("Marked watched"); });
+  $("shLater").addEventListener("click", () => { addLater(v); closeSheet(); refreshList(); toast("Saved to Later"); });
+  $("shWatch").addEventListener("click", () => play());
+  runSummary(v, $("shSummary"), () => sheetVideo === v, play);
+}
+
+function showSummary(text, box, onSeek) {
   const inline = s => esc(s).replace(/\*\*/g, "").replace(/\[(\d+(?::\d{1,2}){1,2})\]/g,
     (_, t) => `<button class="tstamp" data-t="${t}">${t}</button>`);
   let html = "", list = false;
@@ -731,10 +896,9 @@ function showSummary(text) {
     else html += `<p>${inline(line)}</p>`;
   }
   if (list) html += "</ul>";
-  const box = $("plSummary");
   box.innerHTML = html;
   box.querySelectorAll(".tstamp").forEach(b => b.addEventListener("click", () =>
-    seekTo(b.dataset.t.split(":").reduce((a, n) => a * 60 + (+n), 0))));
+    onSeek(b.dataset.t.split(":").reduce((a, n) => a * 60 + (+n), 0))));
 }
 
 /* Subscription route: the prompt goes via the clipboard to an Apple Shortcut
@@ -753,22 +917,23 @@ async function copyWhenReady(textPromise) {
   } catch (e) { return false; }
 }
 
-function showPromptSend(prompt) {
-  $("plSummary").innerHTML = `<p>Your summary opens in Claude. If nothing happened, tap Send to Claude.</p>
+function showPromptSend(prompt, box) {
+  box.innerHTML = `<p>Your summary opens in Claude. If nothing happened, tap Send to Claude.</p>
     <div class="row"><button class="btn small primary" id="sendPromptBtn">Send to Claude</button>
     <button class="btn small" id="copyPromptBtn">Copy transcript</button></div>
     <p class="hint">First time? Settings → Video summaries has the one-off setup.</p>`;
-  $("sendPromptBtn").addEventListener("click", async () => {
+  box.querySelector("#sendPromptBtn").addEventListener("click", async () => {
     if (await copyText(prompt)) openShortcut(); else toast("Could not copy the transcript");
   });
-  $("copyPromptBtn").addEventListener("click", async () =>
+  box.querySelector("#copyPromptBtn").addEventListener("click", async () =>
     toast(await copyText(prompt) ? "Copied. Paste it into Claude" : "Could not copy the transcript"));
 }
 
 function seekTo(sec) {
   const v = vid(), frame = $("plVideo").querySelector("iframe");
   if (v) { v.currentTime = sec; v.play().catch(() => {}); }
-  else if (frame && current) frame.src = officialSrc(current.id) + "&start=" + sec;
+  else if (ytp) { ytp.seekTo(sec, true); ytp.playVideo(); }
+  else if (frame && current) frame.src = officialSrc(current.id, sec);
   else toast("The video isn't loaded");
 }
 
@@ -780,13 +945,13 @@ function renderSpeedChips() {
     renderSpeedChips();
     const v = vid();
     if (v) v.playbackRate = state.speed;
-    else if (state.instance === YT_OFFICIAL) toast("Speed control works on Invidious sources");
+    else if (ytp) ytp.setPlaybackRate(state.speed);
   }));
 }
 
 function renderQualityChips() {
   const el = $("qualityChips");
-  if (state.instance === YT_OFFICIAL && !vid()) {
+  if (onYouTube) {
     el.innerHTML = `<span class="hint">Use the ⚙️ menu inside the YouTube player.</span>`;
     return;
   }
@@ -910,6 +1075,7 @@ async function testInstance() {
     if (res.ok) {
       const j = await res.json();
       const n = (j.formatStreams || []).filter(f => f.url).length;
+      if (n) store.set("adFreeRetryAt", 0);
       s.textContent = n ? "✅ working (video streams available)"
         : "⚠️ reachable, but no video streams — try another";
     }
@@ -941,6 +1107,7 @@ function bindSettings() {
   renderInstanceSelect();
   $("instanceSelect").addEventListener("change", e => {
     state.instance = e.target.value; store.set("instance", state.instance);
+    store.set("adFreeRetryAt", 0);                 // try ad-free sources again
     $("instanceStatus").textContent = "";
   });
   $("addInstanceBtn").addEventListener("click", () => {
@@ -951,6 +1118,7 @@ function bindSettings() {
       state.customInstances.push(v); store.set("customInstances", state.customInstances);
     }
     state.instance = v; store.set("instance", v);
+    store.set("adFreeRetryAt", 0);
     renderInstanceSelect(); $("customInstance").value = "";
     toast("Source added — tap Test source");
   });
@@ -973,6 +1141,7 @@ function bindSettings() {
   $("clearWatchedBtn").addEventListener("click", () => {
     state.watched = []; watchedSet = new Set();
     store.set("watched", state.watched);
+    state.progress = []; store.set("progress", state.progress);
     updateWatchedCount();
     toast("Watch history cleared");
   });
@@ -993,7 +1162,8 @@ function bindSettings() {
       channels: state.channels, instance: state.instance, customInstances: state.customInstances,
       proxy: state.proxy, hideShorts: state.hideShorts, perChannel: state.perChannel,
       speed: state.speed, quality: state.quality,
-      hideWatched: state.hideWatched, watched: state.watched
+      hideWatched: state.hideWatched, watched: state.watched,
+      later: state.later, progress: state.progress
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
@@ -1013,7 +1183,9 @@ function bindSettings() {
         state.watched = data.watched.slice(-2000).map(w => typeof w === "string" ? { id: w, ts: 0 } : w);
         watchedSet = new Set(state.watched.map(w => w.id));
       }
-      for (const k of ["channels", "instance", "customInstances", "proxy", "hideShorts", "perChannel", "speed", "quality", "hideWatched", "watched"])
+      for (const k of ["later", "progress"])
+        if (Array.isArray(data[k])) state[k] = data[k].filter(v => v && v.id);
+      for (const k of ["channels", "instance", "customInstances", "proxy", "hideShorts", "perChannel", "speed", "quality", "hideWatched", "watched", "later", "progress"])
         store.set(k, state[k]);
       state.feedCache = null; store.set("feedCache", null);
       renderChannels(); renderInstanceSelect(); bindSettingsValues();
@@ -1035,8 +1207,8 @@ function updateWatchedCount() {
 }
 
 /* ---------------- navigation ---------------- */
-const TABS = ["feed", "search", "watched", "settings"];
-const TAB_TITLES = { feed: "Subscriptions", search: "Search", watched: "Watched", settings: "Settings" };
+const TABS = ["feed", "later", "search", "watched", "settings"];
+const TAB_TITLES = { feed: "Subscriptions", later: "Later", search: "Search", watched: "Watched", settings: "Settings" };
 function switchTab(name) {
   TABS.forEach(t => {
     $("screen-" + t).classList.toggle("active", t === name);
@@ -1045,6 +1217,7 @@ function switchTab(name) {
   $("headerTitle").textContent = TAB_TITLES[name];
   if (name === "settings") updateWatchedCount();
   if (name === "watched") renderWatched();
+  if (name === "later") renderLater();
   $("refreshBtn").style.visibility = name === "feed" ? "visible" : "hidden";
   $("clearAllBtn").style.display = name === "feed" ? "" : "none";
   window.scrollTo(0, 0);
@@ -1059,7 +1232,7 @@ function init() {
     const vids = (state.feedCache && state.feedCache.videos) || [];
     let n = 0;
     for (const v of vids) {
-      if (!watchedSet.has(v.id)) { markWatched(v); n++; }
+      if (!watchedSet.has(v.id) && !isLater(v.id)) { markWatched(v); n++; }
     }
     if (!state.hideWatched) {                 // clearing implies hiding watched
       state.hideWatched = true; store.set("hideWatched", true);
@@ -1071,6 +1244,9 @@ function init() {
   $("playerClose").addEventListener("click", closePlayer);
   $("backBtn").addEventListener("click", closePlayer);
   $("cvBack").addEventListener("click", closeChannel);
+  setInterval(saveProgress, 5000);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) saveProgress(); });
+  $("modal").addEventListener("click", e => { if (e.target === $("modal")) closeSheet(); });
   $("copyLinkBtn").addEventListener("click", copyLink);
   $("summaryBtn").addEventListener("click", toggleSummary);
   $("descToggle").addEventListener("click", () => {
