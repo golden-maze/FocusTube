@@ -626,8 +626,17 @@ function loadYouTubeApi() {
 function applyYouTubeSpeed() {
   if (ytp && ytp.getPlaybackRate() !== state.speed) ytp.setPlaybackRate(state.speed);
 }
+/* YouTube sometimes starts with captions on. Switch them off at the start only,
+   so that turning them on by hand later still works. */
+function captionsOff(player, startAt) {
+  try {
+    if (player.getCurrentTime() > startAt + 10 || !(player.getOptions() || []).includes("captions")) return;
+    player.setOption("captions", "track", {});
+    player.unloadModule("captions");
+  } catch (e) { /* not supported by this player version */ }
+}
 async function mountYouTube() {
-  const v = current;
+  const v = current, startAt = v.at;
   ytp = null; onYouTube = true; streams = [];
   renderQualityChips();
   loadDescriptionFromYT(v.id);
@@ -646,8 +655,9 @@ async function mountYouTube() {
       // 1 = playing: set the speed again, as an ad can reset it
       onStateChange: e => {
         if (current !== v) return;
-        if (e.data === 1) applyYouTubeSpeed(); else saveProgress();
-      }
+        if (e.data === 1) { applyYouTubeSpeed(); captionsOff(player, startAt); } else saveProgress();
+      },
+      onApiChange: () => { if (current === v) captionsOff(player, startAt); }   // captions just loaded
     }
   });
 }
@@ -836,7 +846,11 @@ async function runSummary(v, box, alive, onSeek) {
     const ready = r.prompt && await copied;
     if (!alive()) return;
     if (r.summary) showSummary(r.summary, box, onSeek);
-    else { showPromptSend(r.prompt, box); if (ready) openShortcut(); }
+    else {
+      showPromptSend(r.prompt, box, v, onSeek);
+      store.set("pendingSummary", { v: videoInfo(v), ts: Date.now() });   // survives iOS unloading the app
+      if (ready) openShortcut();
+    }
   } catch (e) {
     if (alive()) box.innerHTML = `<p>${esc(e.message)}</p>`;
   }
@@ -861,7 +875,7 @@ function closeSheet() {
   $("modal").classList.remove("open");
   $("sheetContent").innerHTML = "";
 }
-function openSummarySheet(v) {
+function openSummarySheet(v, waiting) {
   sheetVideo = v;
   $("sheetContent").innerHTML = `
     <div class="sheethead"><h3>${esc(v.title)}</h3><button class="btn small" id="shClose">Close</button></div>
@@ -877,14 +891,16 @@ function openSummarySheet(v) {
   $("shWatched").addEventListener("click", () => { finishVideo(v); closeSheet(); refreshList(); toast("Marked watched"); });
   $("shLater").addEventListener("click", () => { addLater(v); closeSheet(); refreshList(); toast("Saved to Later"); });
   $("shWatch").addEventListener("click", () => play());
-  runSummary(v, $("shSummary"), () => sheetVideo === v, play);
+  if (waiting) showPromptSend(null, $("shSummary"), v, play);
+  else runSummary(v, $("shSummary"), () => sheetVideo === v, play);
 }
 
 function showSummary(text, box, onSeek) {
   const inline = s => esc(s).replace(/\*\*/g, "").replace(/\[(\d+(?::\d{1,2}){1,2})\]/g,
     (_, t) => `<button class="tstamp" data-t="${t}">${t}</button>`);
   let html = "", list = false;
-  for (const raw of text.split("\n")) {
+  // Shortcuts can flatten the reply into one line: put each point back on its own
+  for (const raw of text.replace(/\s+[-•]\s+(?=\[\d+:\d)/g, "\n- ").split("\n")) {
     const line = raw.trim();
     if (!line) continue;
     const li = /^[-•*]\s+(.*)/.exec(line);
@@ -917,16 +933,29 @@ async function copyWhenReady(textPromise) {
   } catch (e) { return false; }
 }
 
-function showPromptSend(prompt, box) {
-  box.innerHTML = `<p>Your summary opens in Claude. If nothing happened, tap Send to Claude.</p>
-    <div class="row"><button class="btn small primary" id="sendPromptBtn">Send to Claude</button>
-    <button class="btn small" id="copyPromptBtn">Copy transcript</button></div>
+/* Waiting for Claude: the Shortcut leaves the summary on the clipboard and
+   reopens FocusTube, where one tap shows and saves it. */
+const PENDING_MS = 10 * 60 * 1000;
+function showPromptSend(prompt, box, v, onSeek) {
+  box.innerHTML = `<p>Claude is writing your summary. Once you're back here, tap Show summary.</p>
+    <div class="row"><button class="btn small primary" id="showSummaryBtn">Show summary</button>
+    ${prompt ? `<button class="btn small" id="sendPromptBtn">Send again</button>` : ""}</div>
     <p class="hint">First time? Settings → Video summaries has the one-off setup.</p>`;
-  box.querySelector("#sendPromptBtn").addEventListener("click", async () => {
+  box.querySelector("#showSummaryBtn").addEventListener("click", async () => {
+    let text = "";
+    try { text = await navigator.clipboard.readText(); }
+    catch (e) { return toast("Tap Paste when iOS asks"); }
+    text = text.trim();
+    // the prompt itself also says TAKEAWAY, and an older summary may still be on the clipboard
+    if (!/^\W*TAKEAWAY/i.test(text) || savedSummaries().some(s => s.text === text && s.id !== v.id))
+      return toast("No new summary copied yet");
+    saveSummary(v.id, text);
+    store.set("pendingSummary", null);
+    showSummary(text, box, onSeek);
+  });
+  if (prompt) box.querySelector("#sendPromptBtn").addEventListener("click", async () => {
     if (await copyText(prompt)) openShortcut(); else toast("Could not copy the transcript");
   });
-  box.querySelector("#copyPromptBtn").addEventListener("click", async () =>
-    toast(await copyText(prompt) ? "Copied. Paste it into Claude" : "Could not copy the transcript"));
 }
 
 function seekTo(sec) {
@@ -1264,6 +1293,8 @@ function init() {
   bindSettings();
   renderChannels();
   loadFeed(false);
+  const pending = store.get("pendingSummary", null);
+  if (pending && Date.now() - pending.ts < PENDING_MS) openSummarySheet(pending.v, true);
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
