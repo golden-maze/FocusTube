@@ -147,6 +147,17 @@ input:focus{border-color:#555;}
   padding:7px 15px;font-size:14px;cursor:pointer;}
 .chip.active{background:var(--fg);color:#000;border-color:var(--fg);font-weight:600;}
 
+.pl-actions{display:flex;gap:8px;margin:0 0 16px;}
+.pl-actions .btn{flex:1;padding:11px 12px;}
+.btn:disabled{opacity:.55;cursor:default;}
+.plsum{background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:14px;
+  margin:0 0 18px;font-size:15px;line-height:1.5;word-break:break-word;}
+.plsum p{margin:0 0 10px;}
+.plsum ul{margin:0 0 10px;padding-left:18px;}
+.plsum li{margin:0 0 8px;}
+.plsum > :last-child{margin-bottom:0;}
+.tstamp{background:none;border:none;color:var(--accent);font-size:inherit;padding:0;cursor:pointer;}
+
 /* ---------- toast ---------- */
 #toast{position:fixed;left:50%;bottom:calc(var(--safe-bottom) + 84px);transform:translateX(-50%);
   background:#333;color:#fff;padding:10px 18px;border-radius:22px;font-size:14px;z-index:99;
@@ -206,6 +217,18 @@ input:focus{border-color:#555;}
           <button class="btn small" id="saveKeyBtn">Save</button>
         </div>
         <div class="hint">Used for the feed and search only. Stored on this device. See the setup guide for how to create one (free).</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Video summaries</h2>
+      <div class="card">
+        <label for="claudeKeyInput">Claude API key (optional)</label>
+        <div class="row">
+          <input type="password" id="claudeKeyInput" placeholder="sk-ant-..." autocomplete="off">
+          <button class="btn small" id="saveClaudeKeyBtn">Save</button>
+        </div>
+        <div class="hint">With a key, summaries appear inside FocusTube and are billed to your Claude API account. Without one, Summarise prepares the transcript for you to paste into Claude. The key is stored on this device and sent only to Anthropic.</div>
       </div>
     </div>
 
@@ -271,7 +294,7 @@ input:focus{border-color:#555;}
           <button class="btn small" id="importBtn">Import</button>
           <input type="file" id="importFile" accept=".json" style="display:none">
         </div>
-        <div class="hint">Exports channels and preferences (not your API key) as a JSON file.</div>
+        <div class="hint">Exports channels and preferences (not your API keys) as a JSON file.</div>
       </div>
     </div>
   </div>
@@ -303,6 +326,11 @@ input:focus{border-color:#555;}
   <div class="pl-body">
     <p class="pl-title" id="plTitle"></p>
     <p class="pl-sub" id="plSub"></p>
+    <div class="pl-actions">
+      <button class="btn" id="copyLinkBtn">Copy link</button>
+      <button class="btn" id="summaryBtn">Summarise</button>
+    </div>
+    <div class="plsum" id="plSummary" aria-live="polite" style="display:none"></div>
     <button class="descToggle" id="descToggle" style="display:none">Description ▾</button>
     <div class="pldesc" id="plDesc" style="display:none"></div>
     <p class="pl-label">Speed</p>
