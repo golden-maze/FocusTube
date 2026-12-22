@@ -183,8 +183,54 @@ async function fetchDetails(ids) {
   return map;
 }
 
-function isShort(v) {
+/* Shorts: YouTube keeps a playlist of each channel's Shorts ("UUSH" + channel id),
+   so short normal videos can be told apart from real Shorts. The length rule is only
+   a fallback for when that playlist cannot answer. */
+const SHORT_MAX = 183;                             // Shorts run up to 3 minutes
+function looksLikeShort(v) {
   return (v.dur > 0 && v.dur <= 61) || /#shorts/i.test(v.title);
+}
+async function fetchShortsList(channelId) {
+  try {
+    const d = await yt("playlistItems", {
+      part: "contentDetails", playlistId: "UUSH" + channelId.slice(2), maxResults: 50
+    });
+    const items = (d.items || []).map(it => it.contentDetails);
+    store.set("shortsListSeen", true);
+    return {
+      ids: new Set(items.map(c => c.videoId)),
+      // 50 = there may be older ones: then only videos newer than the last entry are certain
+      since: items.length < 50 ? 0 : Math.min(...items.map(c => new Date(c.videoPublishedAt).getTime() || Infinity))
+    };
+  } catch (e) {
+    return e.message === "HTTP_404" ? "none" : null;   // no such playlist = channel without Shorts
+  }
+}
+async function withoutShorts(videos) {
+  const known = store.get("shortVerdicts", {}) || {};
+  const open = videos.filter(v => v.dur > 0 && v.dur <= SHORT_MAX && v.channelId && !(v.id in known));
+  const lists = new Map();
+  await Promise.all([...new Set(open.map(v => v.channelId))].map(async c => lists.set(c, await fetchShortsList(c))));
+  const listsWork = store.get("shortsListSeen", false);
+  for (const v of open) {
+    const list = lists.get(v.channelId), at = new Date(v.published).getTime();
+    let short = null;
+    if (list === "none") { if (listsWork) short = false; }
+    else if (list) {
+      if (list.ids.has(v.id)) short = true;
+      else if (at > list.since) short = false;
+    }
+    if (short === null) continue;
+    v._short = short;
+    // a brand-new Short may not be listed yet, so look again until it is a day old
+    if (short || Date.now() - at > 24 * 3600 * 1000) known[v.id] = short;
+  }
+  if (open.length) store.set("shortVerdicts", Object.fromEntries(Object.entries(known).slice(-1500)));
+  return videos.filter(v => {
+    const short = v._short ?? known[v.id] ?? looksLikeShort(v);
+    delete v._short;
+    return !short;
+  });
 }
 
 /* ---------------- feed ---------------- */
@@ -238,7 +284,7 @@ async function loadFeed(force) {
     const details = await fetchDetails(results.map(v => v.id));
     let videos = results.map(v => ({ ...v, ...(details.get(v.id) || { dur: 0, live: false }) }))
       .filter(v => !v.live);
-    if (state.hideShorts) videos = videos.filter(v => !isShort(v));
+    if (state.hideShorts) videos = await withoutShorts(videos);
     videos.sort((a, b) => new Date(b.published) - new Date(a.published));
     videos = videos.slice(0, 200);
 
@@ -416,7 +462,7 @@ async function openChannel(cid, title) {
     const details = await fetchDetails(base.map(v => v.id));
     let videos = base.map(v => ({ ...v, ...(details.get(v.id) || { dur: 0, live: false }) }))
       .filter(v => !v.live);
-    if (state.hideShorts) videos = videos.filter(v => !isShort(v));
+    if (state.hideShorts) videos = await withoutShorts(videos);
     if (chView.id !== cid) return;               // view changed meanwhile
     chView.videos = videos;
     renderVideos($("cvContent"), videos, "No videos found.", { dimWatched: true, save: true });
@@ -454,7 +500,7 @@ async function runSearch(q) {
     }));
     const details = await fetchDetails(base.map(v => v.id));
     let videos = base.map(v => ({ ...v, ...(details.get(v.id) || { dur: 0, live: false }) }));
-    if (state.hideShorts) videos = videos.filter(v => !isShort(v));
+    if (state.hideShorts) videos = await withoutShorts(videos);
 
     el.innerHTML = "";
     if (chans.length) {
