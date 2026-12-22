@@ -841,15 +841,19 @@ async function runSummary(v, box, alive, onSeek) {
   try {
     const job = summaryJob(v);
     const copied = state.claudeKey ? null
-      : copyWhenReady(job.then(r => { if (!r.prompt) throw new Error("no prompt"); return r.prompt; }));
+      : copyWhenReady(job.then(r => {
+          if (!r.prompt || fitsLink(r.prompt)) throw new Error("clipboard not needed");
+          return r.prompt;
+        }));
     const r = await job;
-    const ready = r.prompt && await copied;
+    const viaClipboard = r.prompt && await copied;
     if (!alive()) return;
     if (r.summary) showSummary(r.summary, box, onSeek);
     else {
       showPromptSend(r.prompt, box, v, onSeek);
       store.set("pendingSummary", { v: videoInfo(v), ts: Date.now() });   // survives iOS unloading the app
-      if (ready) openShortcut();
+      if (viaClipboard) openShortcut();
+      else if (fitsLink(r.prompt)) openShortcut(r.prompt);
     }
   } catch (e) {
     if (alive()) box.innerHTML = `<p>${esc(e.message)}</p>`;
@@ -917,11 +921,16 @@ function showSummary(text, box, onSeek) {
     onSeek(b.dataset.t.split(":").reduce((a, n) => a * 60 + (+n), 0))));
 }
 
-/* Subscription route: the prompt goes via the clipboard to an Apple Shortcut
-   whose "Ask Claude" action runs on the user's own Claude plan. */
-function openShortcut() {
-  location.href = "shortcuts://run-shortcut?name=" + encodeURIComponent("FocusTube Summary") + "&input=clipboard";
-}
+/* Subscription route: an Apple Shortcut whose "Ask Claude" action runs on the
+   user's own Claude plan. The prompt travels inside the link, because reading it
+   from the clipboard makes iOS ask for permission every time. Very long prompts
+   still use the clipboard, as does Send again in case a link was too long. */
+const MAX_LINK = 100000;
+const fitsLink = (prompt) => encodeURIComponent(prompt).length <= MAX_LINK;
+const shortcutUrl = (prompt) =>
+  "shortcuts://run-shortcut?name=" + encodeURIComponent("FocusTube Summary") +
+  (prompt ? "&input=text&text=" + encodeURIComponent(prompt) : "&input=clipboard");
+function openShortcut(prompt) { location.href = shortcutUrl(prompt); }
 /* Must be called directly from the tap: iOS only allows a clipboard write then,
    but accepts text that arrives later. */
 async function copyWhenReady(textPromise) {
