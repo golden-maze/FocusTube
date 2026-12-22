@@ -412,7 +412,7 @@ function openPlayer(d) {
   markWatched(d);
   $("plTitle").textContent = d.title;
   $("plSub").textContent = `${d.channel} · ${timeAgo(d.published)}`;
-  streams = [];
+  streams = []; ytp = null; onYouTube = false;
   setDescription("");
   resetSummary();
   renderSpeedChips();
@@ -420,8 +420,7 @@ function openPlayer(d) {
   $("player").classList.add("open");
   document.body.style.overflow = "hidden";
   if (state.instance === YT_OFFICIAL) {
-    $("plVideo").innerHTML = officialIframe(d.id);
-    loadDescriptionFromYT(d.id);
+    mountYouTube();
   } else {
     startInvidious();
   }
@@ -445,7 +444,7 @@ async function loadDescriptionFromYT(id) {
 async function fetchStreams(instance, id) {
   const url = `${instance}/api/v1/videos/${id}${state.proxy ? "?local=true" : ""}`;
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 10000);
+  const t = setTimeout(() => ctrl.abort(), 5000);
   const res = await fetch(url, { signal: ctrl.signal });
   clearTimeout(t);
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -458,7 +457,10 @@ async function fetchStreams(instance, id) {
 }
 
 let sourceQueue = [];
+/* Most public sources no longer serve video to web apps. Once all have failed,
+   go straight to YouTube for a day instead of waiting for them on every video. */
 function startInvidious() {
+  if (Date.now() < store.get("adFreeRetryAt", 0)) return mountYouTube();
   sourceQueue = [state.instance, ...allInstances().filter(i => i !== state.instance)];
   tryNextSource();
 }
@@ -484,7 +486,11 @@ async function tryNextSource() {
       return;
     } catch (e) { /* try next source */ }
   }
-  if (current && current.id === id) playerError();
+  if (current && current.id === id) {
+    store.set("adFreeRetryAt", Date.now() + 24 * 60 * 60 * 1000);
+    toast("No ad-free source available. Playing via YouTube");
+    mountYouTube();
+  }
 }
 
 function mountVideo(streamObj, startAt) {
@@ -500,16 +506,49 @@ function mountVideo(streamObj, startAt) {
   v.play().catch(() => {});
 }
 
-function playerError() {
-  if (!current) return;
-  $("plVideo").innerHTML = `<div class="plmsg">
-      <p>This source couldn't play the video.</p>
-      <p style="color:var(--fg2);font-size:13px;margin:0">Switch source in Settings → Player, or:</p>
-      <button class="btn" id="ytFallback">Play via YouTube (may show ads)</button>
-    </div>`;
-  $("ytFallback").addEventListener("click", () => {
-    $("plVideo").innerHTML = officialIframe(current.id);
-    loadDescriptionFromYT(current.id);
+/* Official YouTube player, driven through YouTube's IFrame API so that the
+   speed buttons, summary pause and timestamps work there too. */
+let ytApi = null;                                  // promise for the API script
+let ytp = null;                                    // YT.Player once it is ready
+let onYouTube = false;
+function loadYouTubeApi() {
+  if (!ytApi) {
+    ytApi = new Promise((resolve, reject) => {
+      if (window.YT && window.YT.Player) return resolve();
+      window.onYouTubeIframeAPIReady = resolve;
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.onerror = () => { tag.remove(); reject(new Error("blocked")); };
+      setTimeout(() => reject(new Error("timeout")), 8000);
+      document.head.appendChild(tag);
+    });
+    ytApi.catch(() => { ytApi = null; });          // allow another try next time
+  }
+  return ytApi;
+}
+function applyYouTubeSpeed() {
+  if (ytp && ytp.getPlaybackRate() !== state.speed) ytp.setPlaybackRate(state.speed);
+}
+async function mountYouTube() {
+  const v = current;
+  ytp = null; onYouTube = true; streams = [];
+  renderQualityChips();
+  loadDescriptionFromYT(v.id);
+  $("plVideo").innerHTML = `<div id="ytMount"></div>`;
+  try { await loadYouTubeApi(); }
+  catch (e) {                                      // plain embed: plays, but without speed control
+    if (current === v) $("plVideo").innerHTML = officialIframe(v.id);
+    return;
+  }
+  if (current !== v) return;                       // player closed / changed meanwhile
+  const player = new YT.Player("ytMount", {
+    host: "https://www.youtube-nocookie.com", videoId: v.id, width: "100%", height: "100%",
+    playerVars: { autoplay: 1, playsinline: 1, rel: 0 },
+    events: {
+      onReady: () => { if (current === v) { ytp = player; applyYouTubeSpeed(); } },
+      // 1 = playing: set the speed again, as an ad can reset it
+      onStateChange: e => { if (current === v && e.data === 1) applyYouTubeSpeed(); }
+    }
   });
 }
 
@@ -519,7 +558,7 @@ function closePlayer() {
   const channelOpen = $("channelView").classList.contains("open");
   document.body.style.overflow = channelOpen ? "hidden" : "";
   current = null;
-  streams = [];
+  streams = []; ytp = null; onYouTube = false;
   // refresh whatever list sits underneath so just-watched videos update
   if (channelOpen && chView.id) {
     renderVideos($("cvContent"), chView.videos, "No videos found.", { dimWatched: true });
@@ -691,7 +730,7 @@ async function toggleSummary() {
   if (!current) return;
   const v = current, box = $("plSummary"), btn = $("summaryBtn");
   if (box.style.display !== "none") return resetSummary();   // second tap hides it
-  if (vid()) vid().pause();
+  if (vid()) vid().pause(); else if (ytp) ytp.pauseVideo();
   box.style.display = "block";
   const saved = savedSummaries().find(s => s.id === v.id);
   if (saved) { btn.textContent = "Hide summary"; return showSummary(saved.text); }
@@ -768,6 +807,7 @@ function showPromptSend(prompt) {
 function seekTo(sec) {
   const v = vid(), frame = $("plVideo").querySelector("iframe");
   if (v) { v.currentTime = sec; v.play().catch(() => {}); }
+  else if (ytp) { ytp.seekTo(sec, true); ytp.playVideo(); }
   else if (frame && current) frame.src = officialSrc(current.id) + "&start=" + sec;
   else toast("The video isn't loaded");
 }
@@ -780,13 +820,13 @@ function renderSpeedChips() {
     renderSpeedChips();
     const v = vid();
     if (v) v.playbackRate = state.speed;
-    else if (state.instance === YT_OFFICIAL) toast("Speed control works on Invidious sources");
+    else if (ytp) ytp.setPlaybackRate(state.speed);
   }));
 }
 
 function renderQualityChips() {
   const el = $("qualityChips");
-  if (state.instance === YT_OFFICIAL && !vid()) {
+  if (onYouTube) {
     el.innerHTML = `<span class="hint">Use the ⚙️ menu inside the YouTube player.</span>`;
     return;
   }
@@ -910,6 +950,7 @@ async function testInstance() {
     if (res.ok) {
       const j = await res.json();
       const n = (j.formatStreams || []).filter(f => f.url).length;
+      if (n) store.set("adFreeRetryAt", 0);
       s.textContent = n ? "✅ working (video streams available)"
         : "⚠️ reachable, but no video streams — try another";
     }
@@ -941,6 +982,7 @@ function bindSettings() {
   renderInstanceSelect();
   $("instanceSelect").addEventListener("change", e => {
     state.instance = e.target.value; store.set("instance", state.instance);
+    store.set("adFreeRetryAt", 0);                 // try ad-free sources again
     $("instanceStatus").textContent = "";
   });
   $("addInstanceBtn").addEventListener("click", () => {
@@ -951,6 +993,7 @@ function bindSettings() {
       state.customInstances.push(v); store.set("customInstances", state.customInstances);
     }
     state.instance = v; store.set("instance", v);
+    store.set("adFreeRetryAt", 0);
     renderInstanceSelect(); $("customInstance").value = "";
     toast("Source added — tap Test source");
   });
