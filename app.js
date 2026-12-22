@@ -551,7 +551,7 @@ async function copyLink() {
 
 /* ---------------- summary ----------------
    Captions come from the Invidious sources. With a Claude API key the summary is
-   written in-app; without one the transcript is offered for pasting into Claude. */
+   written in-app; without one it is sent to the Claude app through an Apple Shortcut. */
 const SUMMARY_MODEL = "claude-haiku-5-5";
 const summaryJobs = new Map();                     // id -> promise, so a video is never requested twice
 
@@ -699,10 +699,15 @@ async function toggleSummary() {
   btn.disabled = true; btn.textContent = "Summarising…";
   box.innerHTML = `<p style="color:var(--fg2)">Reading the captions…</p>`;
   try {
-    const r = await summaryJob(v);
+    const job = summaryJob(v);
+    const copied = state.claudeKey ? null
+      : copyWhenReady(job.then(r => { if (!r.prompt) throw new Error("no prompt"); return r.prompt; }));
+    const r = await job;
+    const ready = r.prompt && await copied;
     if (current !== v) return;                     // player closed / changed meanwhile
     btn.textContent = "Hide summary";
-    if (r.summary) showSummary(r.summary); else showPromptCopy(r.prompt);
+    if (r.summary) showSummary(r.summary);
+    else { showPromptSend(r.prompt); if (ready) openShortcut(); }
   } catch (e) {
     if (current !== v) return;
     btn.textContent = "Close";
@@ -733,11 +738,30 @@ function showSummary(text) {
     seekTo(b.dataset.t.split(":").reduce((a, n) => a * 60 + (+n), 0))));
 }
 
-function showPromptCopy(prompt) {
-  $("plSummary").innerHTML = `<p>Transcript ready. Copy it, then paste it into Claude for the summary.</p>
-    <div class="row"><button class="btn small primary" id="copyPromptBtn">Copy transcript</button>
-    <a class="btn small" href="https://claude.ai/new" target="_blank" rel="noopener">Open Claude</a></div>
-    <p class="hint">To get summaries here in one tap, add a Claude API key in Settings.</p>`;
+/* Subscription route: the prompt goes via the clipboard to an Apple Shortcut
+   whose "Ask Claude" action runs on the user's own Claude plan. */
+function openShortcut() {
+  location.href = "shortcuts://run-shortcut?name=" + encodeURIComponent("FocusTube Summary") + "&input=clipboard";
+}
+/* Must be called directly from the tap: iOS only allows a clipboard write then,
+   but accepts text that arrives later. */
+async function copyWhenReady(textPromise) {
+  try {
+    await navigator.clipboard.write([new ClipboardItem({
+      "text/plain": textPromise.then(t => new Blob([t], { type: "text/plain" }))
+    })]);
+    return true;
+  } catch (e) { return false; }
+}
+
+function showPromptSend(prompt) {
+  $("plSummary").innerHTML = `<p>Your summary opens in Claude. If nothing happened, tap Send to Claude.</p>
+    <div class="row"><button class="btn small primary" id="sendPromptBtn">Send to Claude</button>
+    <button class="btn small" id="copyPromptBtn">Copy transcript</button></div>
+    <p class="hint">First time? Settings → Video summaries has the one-off setup.</p>`;
+  $("sendPromptBtn").addEventListener("click", async () => {
+    if (await copyText(prompt)) openShortcut(); else toast("Could not copy the transcript");
+  });
   $("copyPromptBtn").addEventListener("click", async () =>
     toast(await copyText(prompt) ? "Copied. Paste it into Claude" : "Could not copy the transcript"));
 }
