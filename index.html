@@ -71,6 +71,8 @@ input:focus{border-color:#555;}
 .vsub{font-size:12px;color:var(--fg2);}
 .vcard.watched{opacity:.45;}
 .chanlink{text-decoration:underline dotted;text-underline-offset:2px;cursor:pointer;}
+.vtake{font-size:12.5px;line-height:1.4;color:var(--fg);margin:5px 0 0;
+  display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;}
 .vactions{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;}
 .prog{position:absolute;left:0;bottom:0;height:3px;background:var(--accent);}
 .vcard{position:relative;}
@@ -240,7 +242,14 @@ input:focus{border-color:#555;}
     <div class="section">
       <h2>Video summaries</h2>
       <div class="card">
-        <label>With your Claude subscription (iPhone, one-off setup)</label>
+        <label for="acerInput">Acer connection code (best)</label>
+        <div class="row">
+          <input type="password" id="acerInput" placeholder="https://…ts.net:8443#…" autocomplete="off">
+          <button class="btn small" id="saveAcerBtn">Connect</button>
+        </div>
+        <div class="hint" id="acerStatus" aria-live="polite"></div>
+        <div class="hint">The Acer summarises on your Claude subscription, including new videos before you open the app. Tailscale must be connected on this phone. If the Acer can't be reached, the options below are used.</div>
+        <label style="margin-top:18px">Or: Apple Shortcut (one-off setup)</label>
         <ol class="hint" style="margin:0 0 4px;padding-left:18px;">
           <li>In Apple's Shortcuts app, tap + and name the shortcut exactly <strong>FocusTube Summary</strong>.</li>
           <li>Add the <strong>Ask Claude</strong> action and set its message to <strong>Shortcut Input</strong>.</li>
@@ -320,7 +329,7 @@ input:focus{border-color:#555;}
           <button class="btn small" id="importBtn">Import</button>
           <input type="file" id="importFile" accept=".json" style="display:none">
         </div>
-        <div class="hint">Exports channels, saved videos, history and preferences (not your API keys) as a JSON file.</div>
+        <div class="hint">Exports channels, saved videos, history and preferences (not your API keys or Acer code) as a JSON file.</div>
       </div>
     </div>
   </div>

@@ -23,6 +23,7 @@ const store = {
 let state = {
   apiKey: store.get("apiKey", ""),
   claudeKey: store.get("claudeKey", ""),
+  acer: store.get("acer", ""),                     // "https://machine.tailnet.ts.net:8443#token"
   channels: store.get("channels", []),            // {id,title,thumb}
   instance: store.get("instance", DEFAULT_INSTANCES[0]),
   customInstances: store.get("customInstances", []),
@@ -200,6 +201,7 @@ async function loadFeed(force) {
   if (!force && cache && Date.now() - cache.ts < 15 * 60 * 1000 && cache.videos.length
       && cache.videos[0].channelId) {
     renderVideos(el, feedFilter(cache.videos), "You're all caught up.", { swipe: "feed" });
+    acerSync(state.feedCache.videos);
     return;
   }
   el.innerHTML = `<div class="spinner"></div>`;
@@ -243,6 +245,7 @@ async function loadFeed(force) {
     state.feedCache = { ts: Date.now(), videos };
     store.set("feedCache", state.feedCache);
     renderVideos(el, feedFilter(videos), "You're all caught up.", { swipe: "feed" });
+    acerSync(state.feedCache.videos);
   } catch (e) {
     el.innerHTML = `<div class="empty">${esc(apiErrorMessage(e))}</div>`;
   }
@@ -263,6 +266,7 @@ function renderVideos(el, videos, emptyMsg, opts = {}) {
       <div class="vmeta">
         <p class="vtitle">${esc(v.title)}</p>
         <p class="vsub"><span class="chanlink">${esc(v.channel)}</span> · ${timeAgo(v.published)}</p>
+        <p class="vtake" style="display:none"></p>
         <div class="vactions">
           <button class="btn small sumBtn">Summarise</button>
           ${opts.save ? `<button class="btn small laterBtn"${isLater(v.id) ? " disabled" : ""}>${isLater(v.id) ? "Saved ✓" : "Later"}</button>` : ""}
@@ -309,6 +313,7 @@ function renderVideos(el, videos, emptyMsg, opts = {}) {
       } : null
     });
   });
+  showTakeaways();
 }
 
 /* re-render whichever list is on screen */
@@ -777,6 +782,70 @@ async function fetchTranscript(id) {
     : "No source could deliver this video's captions. Try again later, or add another source in Settings.");
 }
 
+/* Home server (acer/focustube_server.py), reached over Tailscale. It keeps working
+   while the app is closed and summarises new videos ahead of time. */
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function acerFetch(method, path, body, conn = state.acer) {
+  const [base, token] = conn.split("#");
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(base + path, {
+      method, signal: ctrl.signal,
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      body: body && JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    return data;
+  } finally { clearTimeout(t); }
+}
+async function askAcer(v) {
+  let r = await acerFetch("POST", "/summary", { id: v.id, title: v.title, channel: v.channel, start: true });
+  let misses = 0;
+  for (const end = Date.now() + 6 * 60 * 1000; r.status === "working" && Date.now() < end;) {
+    await sleep(2500);
+    // iOS cuts requests when the app goes to the background, so allow a few misses
+    try { r = await acerFetch("POST", "/summary", { id: v.id }); misses = 0; }
+    catch (e) { if (++misses > 3) throw e; }
+  }
+  if (r.status !== "done") throw new Error(r.error || "The Acer is still working on it. Try again in a minute.");
+  return r.text;
+}
+
+/* tell the Acer which channels to follow, and collect the summaries it has ready */
+let acerSyncedAt = 0;
+async function acerSync(videos) {
+  if (!state.acer) return;
+  try {
+    const channels = state.channels.map(c => ({ id: c.id, title: c.title }));
+    const sig = state.acer + JSON.stringify(channels);
+    if (store.get("acerChannels", "") !== sig) {
+      await acerFetch("PUT", "/channels", { channels });
+      store.set("acerChannels", sig);
+    }
+    if (Date.now() - acerSyncedAt < 60000) return;
+    acerSyncedAt = Date.now();
+    const have = new Set(savedSummaries().map(s => s.id));
+    const ids = videos.map(v => v.id).filter(id => !have.has(id)).slice(0, 300);
+    if (!ids.length) return;
+    const { summaries } = await acerFetch("POST", "/summaries", { ids });
+    for (const [id, text] of Object.entries(summaries)) saveSummary(id, text);
+    showTakeaways();
+  } catch (e) { /* Acer off or Tailscale disconnected: the feed works without it */ }
+}
+const takeawayOf = (text) => (/TAKEAWAY:?\**:?\s*([\s\S]*?)(?=\s+[-•]\s+\[\d|\n|$)/i.exec(text) || [])[1] || "";
+/* one-line takeaway under every listed video that has a summary */
+function showTakeaways() {
+  const saved = new Map(savedSummaries().map(s => [s.id, s.text]));
+  document.querySelectorAll(".vcard").forEach(card => {
+    const text = saved.has(card.dataset.id) ? takeawayOf(saved.get(card.dataset.id)) : "";
+    const p = card.querySelector(".vtake");
+    p.textContent = text;
+    p.style.display = text ? "" : "none";
+  });
+}
+
 async function askClaude(prompt) {
   let res;
   try {
@@ -804,14 +873,21 @@ async function askClaude(prompt) {
 
 function savedSummaries() { return store.get("summaries", []) || []; }   // [{id,text}], oldest first
 function saveSummary(id, text) {
-  try { store.set("summaries", [...savedSummaries().filter(s => s.id !== id), { id, text }].slice(-100)); }
+  try { store.set("summaries", [...savedSummaries().filter(s => s.id !== id), { id, text }].slice(-400)); }
   catch (e) { /* storage full: still shown, just not kept */ }
 }
 
-/* resolves to {summary} or, without a key, {prompt} */
+/* Tries the Acer, then a Claude API key. Resolves to {summary} or, with neither, {prompt}. */
 function summaryJob(v) {
   if (!summaryJobs.has(v.id)) {
     const job = (async () => {
+      if (state.acer) {
+        try {
+          const summary = await askAcer(v);
+          saveSummary(v.id, summary);
+          return { summary };
+        } catch (e) { console.warn("Acer:", e.message); /* fall through to the other routes */ }
+      }
       const prompt = summaryPrompt(v, await fetchTranscript(v.id));
       if (!state.claudeKey) return { prompt };
       const summary = await askClaude(prompt);
@@ -848,7 +924,7 @@ async function runSummary(v, box, alive, onSeek) {
     const r = await job;
     const viaClipboard = r.prompt && await copied;
     if (!alive()) return;
-    if (r.summary) showSummary(r.summary, box, onSeek);
+    if (r.summary) { showSummary(r.summary, box, onSeek); showTakeaways(); }
     else {
       showPromptSend(r.prompt, box, v, onSeek);
       store.set("pendingSummary", { v: videoInfo(v), ts: Date.now() });   // survives iOS unloading the app
@@ -961,6 +1037,7 @@ function showPromptSend(prompt, box, v, onSeek) {
     saveSummary(v.id, text);
     store.set("pendingSummary", null);
     showSummary(text, box, onSeek);
+    showTakeaways();
   });
   if (prompt) box.querySelector("#sendPromptBtn").addEventListener("click", async () => {
     if (await copyText(prompt)) openShortcut(); else toast("Could not copy the transcript");
@@ -1137,6 +1214,18 @@ function bindSettings() {
     state.claudeKey = $("claudeKeyInput").value.trim();
     store.set("claudeKey", state.claudeKey);
     toast(state.claudeKey ? "Claude key saved" : "Claude key cleared");
+  });
+
+  $("acerInput").value = state.acer;
+  $("saveAcerBtn").addEventListener("click", async () => {
+    const conn = $("acerInput").value.trim(), out = $("acerStatus");
+    if (conn && !/^https:\/\/[^\s#]+#\S+$/.test(conn)) { out.textContent = "⚠️ Paste the whole code, including the part after #"; return; }
+    out.textContent = conn ? "⏳ connecting…" : "Disconnected";
+    try { if (conn) out.textContent = `✅ connected, ${(await acerFetch("GET", "/health", null, conn)).summaries} summaries ready`; }
+    catch (e) { out.textContent = "❌ not reachable. Is Tailscale connected on this phone? (" + e.message + ")"; }
+    state.acer = conn; store.set("acer", conn);
+    acerSyncedAt = 0;
+    if (conn) acerSync((state.feedCache && state.feedCache.videos) || []);
   });
 
   $("chanAddBtn").addEventListener("click", handleChannelAdd);
