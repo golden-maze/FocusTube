@@ -94,6 +94,13 @@ input:focus{border-color:#555;}
 
 /* ---------- search ---------- */
 .searchbar{padding:4px 14px 12px;}
+.searchfield{position:relative;flex:1;min-width:0;}
+.searchfield input[type=search]{padding-right:42px;}
+.searchfield input::-webkit-search-cancel-button{display:none;-webkit-appearance:none;}
+.searchclear{position:absolute;right:0;top:0;bottom:0;width:42px;padding:0;border:none;background:none;
+  color:var(--fg2);display:flex;align-items:center;justify-content:center;cursor:pointer;}
+.searchclear svg{width:20px;height:20px;fill:currentColor;}
+.searchfield input:placeholder-shown + .searchclear{display:none;}
 
 /* ---------- settings ---------- */
 .section{padding:18px 16px 6px;}
@@ -214,7 +221,12 @@ input:focus{border-color:#555;}
   <div class="screen" id="screen-search">
     <div class="searchbar">
       <form id="searchForm" class="row">
-        <input type="search" id="searchInput" placeholder="Search videos" autocomplete="off">
+        <div class="searchfield">
+          <input type="search" id="searchInput" placeholder="Search videos" autocomplete="off">
+          <button type="button" class="searchclear" id="searchClear" aria-label="Clear search">
+            <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm5 13.59L15.59 17 12 13.41 8.41 17 7 15.59 10.59 12 7 8.41 8.41 7 12 10.59 15.59 7 17 8.41 13.41 12 17 15.59z"/></svg>
+          </button>
+        </div>
         <button class="btn primary" type="submit">Go</button>
       </form>
     </div>

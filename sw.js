@@ -1,5 +1,5 @@
 /* FocusTube service worker — caches the app shell only */
-const CACHE = "focustube-v8";
+const CACHE = "focustube-v9";
 const SHELL = ["./", "./index.html", "./app.js", "./manifest.webmanifest",
                "./icon-192.png", "./icon-512.png", "./icon-180.png"];
 
