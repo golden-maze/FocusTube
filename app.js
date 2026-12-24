@@ -1400,7 +1400,12 @@ function switchTab(name) {
 
 /* ---------------- init ---------------- */
 function init() {
-  TABS.forEach(t => $("tab-" + t).addEventListener("click", () => switchTab(t)));
+  TABS.forEach(t => $("tab-" + t).addEventListener("click", () => {
+    const again = $("tab-" + t).classList.contains("active");
+    switchTab(t);
+    // must stay synchronous: iOS only opens the keyboard from within the tap itself
+    if (again && t === "search") $("searchInput").focus();
+  }));
   $("refreshBtn").addEventListener("click", () => loadFeed(true));
   $("clearAllBtn").addEventListener("click", () => {
     const vids = (state.feedCache && state.feedCache.videos) || [];
@@ -1428,6 +1433,10 @@ function init() {
     const open = box.style.display !== "none";
     box.style.display = open ? "none" : "block";
     $("descToggle").textContent = open ? "Description ▾" : "Description ▴";
+  });
+  $("searchClear").addEventListener("click", () => {
+    $("searchInput").value = "";
+    $("searchInput").focus();
   });
   $("searchForm").addEventListener("submit", e => {
     e.preventDefault();
